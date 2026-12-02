@@ -92,15 +92,29 @@ class _SSELogHandler(logging.Handler):
             pass
 
 
-def _publish_preview(frame, jpeg_quality=75):
+def _publish_preview_jpeg(jpeg_bytes: bytes):
     global _preview_jpeg, _preview_version
-    ok, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, int(jpeg_quality)])
-    if not ok:
-        return
     with _preview_condition:
-        _preview_jpeg = encoded.tobytes()
+        _preview_jpeg = jpeg_bytes
         _preview_version += 1
         _preview_condition.notify_all()
+
+
+def _publish_preview(frame, jpeg_quality=75, max_width=800):
+    preview_frame = frame
+    if max_width and frame.shape[1] > max_width:
+        scale = float(max_width) / float(frame.shape[1])
+        preview_frame = cv2.resize(
+            frame,
+            (int(max_width), max(1, int(round(frame.shape[0] * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    ok, encoded = cv2.imencode(
+        ".jpg", preview_frame, [cv2.IMWRITE_JPEG_QUALITY, int(jpeg_quality)]
+    )
+    if not ok:
+        return
+    _publish_preview_jpeg(encoded.tobytes())
 
 
 def _clear_preview():
@@ -111,12 +125,20 @@ def _clear_preview():
         _preview_condition.notify_all()
 
 
-def _reload_recognizer(tolerance: float) -> FaceRecognizer:
+def _reload_recognizer(
+    tolerance: float,
+    backend: str = "auto",
+    models_dir: str | None = None,
+    score_threshold: float = 0.75,
+) -> FaceRecognizer:
     """重新加载熟人库。"""
     return FaceRecognizer(
         known_faces_dir=_known_faces_dir,
         tolerance=tolerance,
         cache_path=_face_cache_path,
+        backend=backend,
+        models_dir=models_dir,
+        score_threshold=score_threshold,
     )
 
 
@@ -127,8 +149,26 @@ def _detection_loop(config):
     camera = None
     alert_dispatcher = None
     known_last_logged = {}
-    preview_enabled = config.get("preview", {}).get("enabled", True)
-    preview_quality = config.get("preview", {}).get("jpeg_quality", 75)
+    preview_cfg = config.get("preview", {})
+    preview_enabled = preview_cfg.get("enabled", True)
+    preview_quality = preview_cfg.get("jpeg_quality", 65)
+    preview_max_fps = float(preview_cfg.get("max_fps", 15))
+    preview_min_interval = (1.0 / preview_max_fps) if preview_max_fps > 0 else 0.0
+    preview_max_width = int(preview_cfg.get("max_width", 640))
+    last_preview_time = 0.0
+    annotation_lock = threading.Lock()
+    last_annotations = []
+    last_annotations_time = 0.0
+    annotation_ttl_seconds = 1.0
+    ai_frame_lock = threading.Lock()
+    ai_frame_event = threading.Event()
+    pending_ai_frame = None
+    ai_thread = None
+    rec_backend = config.recognition.get("backend", "auto")
+    models_dir = config.resolve_path(
+        config.recognition.get("models_dir", "./models")
+    )
+    score_threshold = float(config.recognition.get("score_threshold", 0.75))
 
     try:
         _startup_phase = "正在打开摄像头"
@@ -147,6 +187,9 @@ def _detection_loop(config):
         detector = FaceDetector(
             model=config.recognition.get("model", "hog"),
             upsample=config.recognition.get("upsample", 1),
+            backend=rec_backend,
+            models_dir=models_dir,
+            score_threshold=score_threshold,
         )
         _startup_phase = "正在加载熟人样本"
         recognizer = FaceRecognizer(
@@ -155,6 +198,9 @@ def _detection_loop(config):
             cache_path=config.resolve_path(
                 config.database.get("face_cache_path", "./data/face_encodings.db")
             ),
+            backend=rec_backend,
+            models_dir=models_dir,
+            score_threshold=score_threshold,
         )
         stranger_tracker = StrangerTracker(
             tolerance=config.recognition.get("stranger_tolerance", 0.5),
@@ -162,6 +208,7 @@ def _detection_loop(config):
                 "stranger_retention_seconds", 3600
             ),
             max_samples=config.recognition.get("stranger_max_samples", 5),
+            backend=rec_backend,
         )
         _startup_phase = "正在初始化告警模块"
         alerter = Alerter(
@@ -199,80 +246,165 @@ def _detection_loop(config):
         _startup_phase = "running"
         _log.info("检测已启动")
 
+        def _ai_worker():
+            nonlocal recognizer, last_annotations, last_annotations_time, pending_ai_frame
+            while not _stop_event.is_set():
+                if _reload_event.is_set():
+                    _reload_event.clear()
+                    recognizer = _reload_recognizer(
+                        tolerance=config.recognition.get("tolerance", 0.5),
+                        backend=rec_backend,
+                        models_dir=models_dir,
+                        score_threshold=score_threshold,
+                    )
+                    _log.info("熟人库已重新加载 (%d 人)", recognizer.known_count)
+
+                if not ai_frame_event.wait(timeout=0.2):
+                    continue
+                ai_frame_event.clear()
+                with ai_frame_lock:
+                    ai_frame = pending_ai_frame
+                    pending_ai_frame = None
+                if ai_frame is None:
+                    continue
+
+                detection_frame = processor.prepare_frame(ai_frame)
+                _health.record_detection()
+                face_locations = detector.detect(detection_frame)
+                if not face_locations:
+                    with annotation_lock:
+                        last_annotations = []
+                    for departed_id in event_manager.mark_departures():
+                        confirmation.reset(departed_id)
+                        _event_repository.mark_departed(departed_id)
+                    continue
+
+                face_encodings = detector.encode(detection_frame, face_locations)
+                original_locations = processor.restore_locations(face_locations)
+                annotations = []
+                alert_event_ids = []
+                for encoding, location in zip(face_encodings, original_locations):
+                    known_name = recognizer.recognize(encoding)
+                    if known_name is None:
+                        stranger_id = stranger_tracker.identify(encoding)
+                        annotations.append((location, stranger_id, True))
+                        confirmed = confirmation.observe(stranger_id)
+                        event_id = event_manager.observe(stranger_id, confirmed)
+                        if event_id:
+                            _event_repository.record_observation(event_id, stranger_id)
+                            alert_event_ids.append(event_id)
+                    else:
+                        annotations.append((location, known_name, False))
+                        now = time.monotonic()
+                        if now - known_last_logged.get(known_name, 0) >= 30:
+                            _log.info("检测到熟人：%s", known_name)
+                            known_last_logged[known_name] = now
+
+                with annotation_lock:
+                    last_annotations = annotations
+                    last_annotations_time = time.monotonic()
+
+                if alert_event_ids:
+                    alert_frame = annotate_frame(ai_frame, annotations)
+                    for event_id in alert_event_ids:
+                        if alert_dispatcher.submit(alert_frame, event_id):
+                            _health.record_alert()
+
+                confirmation.cleanup()
+                for departed_id in event_manager.mark_departures():
+                    confirmation.reset(departed_id)
+                    _event_repository.mark_departed(departed_id)
+
+        ai_thread = threading.Thread(
+            target=_ai_worker,
+            name="face-ai-worker",
+            daemon=True,
+        )
+        ai_thread.start()
+
         while not _stop_event.is_set():
-            # 检查是否需要重新加载熟人库
-            if _reload_event.is_set():
-                _reload_event.clear()
-                recognizer = _reload_recognizer(
-                    tolerance=config.recognition.get("tolerance", 0.5)
-                )
-                _log.info("熟人库已重新加载 (%d 人)", recognizer.known_count)
+            raw_jpg = camera.get_latest_jpeg() if getattr(camera, "supports_raw_jpeg", False) else None
+            if raw_jpg is not None:
+                _health.set_camera_state(camera.state)
+                _health.record_frame()
+                now_mono = time.monotonic()
+                need_ai = processor.should_process()
+                with annotation_lock:
+                    active_annotations = (
+                        list(last_annotations)
+                        if last_annotations
+                        and (now_mono - last_annotations_time) <= annotation_ttl_seconds
+                        else []
+                    )
+                decoded_frame = None
+                if need_ai or active_annotations:
+                    decoded_frame = cv2.imdecode(
+                        np.frombuffer(raw_jpg, dtype=np.uint8), cv2.IMREAD_COLOR
+                    )
+                if need_ai and decoded_frame is not None:
+                    with ai_frame_lock:
+                        pending_ai_frame = decoded_frame
+                    ai_frame_event.set()
+                if (
+                    preview_enabled
+                    and (now_mono - last_preview_time) >= preview_min_interval
+                ):
+                    if active_annotations and decoded_frame is not None:
+                        _publish_preview(
+                            annotate_frame(decoded_frame, active_annotations),
+                            preview_quality,
+                            preview_max_width,
+                        )
+                    else:
+                        # Zero-copy raw JPEG passthrough: 0ms decode, 0ms encode!
+                        _publish_preview_jpeg(raw_jpg)
+                    last_preview_time = now_mono
+                continue
+
+            if getattr(camera, "supports_raw_jpeg", False):
+                _health.set_camera_state(camera.state)
+                time.sleep(0.01)
+                continue
 
             frame = camera.get_frame()
             _health.set_camera_state(camera.state)
             if frame is None:
-                time.sleep(0.1)
+                time.sleep(0.01)
                 continue
             _health.record_frame()
 
-            if not processor.should_process():
-                time.sleep(0.01)
-                continue
+            if processor.should_process():
+                with ai_frame_lock:
+                    pending_ai_frame = frame
+                ai_frame_event.set()
 
-            detection_frame = processor.prepare_frame(frame)
-            _health.record_detection()
-            face_locations = detector.detect(detection_frame)
-            if not face_locations:
-                if preview_enabled:
-                    _publish_preview(frame, preview_quality)
-                for departed_id in event_manager.mark_departures():
-                    confirmation.reset(departed_id)
-                    _event_repository.mark_departed(departed_id)
-                time.sleep(0.05)
-                continue
-
-            face_encodings = detector.encode(detection_frame, face_locations)
-            original_locations = processor.restore_locations(face_locations)
-            annotations = []
-            alert_event_ids = []
-            for encoding, location in zip(face_encodings, original_locations):
-                known_name = recognizer.recognize(encoding)
-                if known_name is None:
-                    stranger_id = stranger_tracker.identify(encoding)
-                    annotations.append((location, stranger_id, True))
-                    confirmed = confirmation.observe(stranger_id)
-                    event_id = event_manager.observe(stranger_id, confirmed)
-                    if event_id:
-                        _event_repository.record_observation(event_id, stranger_id)
-                        alert_event_ids.append(event_id)
-                else:
-                    annotations.append((location, known_name, False))
-                    now = time.monotonic()
-                    if now - known_last_logged.get(known_name, 0) >= 30:
-                        _log.info("检测到熟人：%s", known_name)
-                        known_last_logged[known_name] = now
-
-            annotated_frame = annotate_frame(frame, annotations)
-            if preview_enabled:
-                _publish_preview(annotated_frame, preview_quality)
-
-            if alert_event_ids:
-                alert_frame = annotated_frame
-                for event_id in alert_event_ids:
-                    if alert_dispatcher.submit(alert_frame, event_id):
-                        _health.record_alert()
-
-            confirmation.cleanup()
-            for departed_id in event_manager.mark_departures():
-                confirmation.reset(departed_id)
-                _event_repository.mark_departed(departed_id)
-
-            time.sleep(0.1)
+            now_mono = time.monotonic()
+            if (
+                preview_enabled
+                and (now_mono - last_preview_time) >= preview_min_interval
+            ):
+                with annotation_lock:
+                    active_annotations = (
+                        list(last_annotations)
+                        if last_annotations
+                        and (now_mono - last_annotations_time) <= annotation_ttl_seconds
+                        else []
+                    )
+                preview_img = (
+                    annotate_frame(frame, active_annotations)
+                    if active_annotations
+                    else frame
+                )
+                _publish_preview(preview_img, preview_quality, preview_max_width)
+                last_preview_time = now_mono
     except Exception as exc:
         _detection_error = str(exc)
         _log.exception("检测线程异常退出: %s", exc)
     finally:
         _startup_event.set()
+        ai_frame_event.set()
+        if ai_thread is not None and ai_thread.is_alive():
+            ai_thread.join(timeout=3)
         if camera is not None:
             camera.release()
         _health.set_camera_state("disconnected")
@@ -321,9 +453,49 @@ def api_preview():
                 image = _preview_jpeg
                 delivered_version = _preview_version
             if image:
-                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + image + b"\r\n"
+                yield (
+                    f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(image)}\r\n\r\n".encode("ascii")
+                    + image
+                    + b"\r\n"
+                )
 
     return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame", headers={"Cache-Control": "no-store"})
+
+
+@app.route("/api/preview/snapshot")
+def api_preview_snapshot():
+    """Return the single latest preview JPEG (zero-queue pull mode for low latency)."""
+    running = _detection_thread is not None and _detection_thread.is_alive()
+    if not running:
+        return jsonify({"ok": False, "message": "检测未运行"}), 409
+
+    since = request.args.get("after", type=int)
+    with _preview_condition:
+        if since is not None and _preview_version == since:
+            _preview_condition.wait_for(
+                lambda: _preview_version != since
+                or not (_detection_thread and _detection_thread.is_alive()),
+                timeout=1.0,
+            )
+        elif _preview_jpeg is None:
+            _preview_condition.wait_for(
+                lambda: _preview_jpeg is not None
+                or not (_detection_thread and _detection_thread.is_alive()),
+                timeout=1.5,
+            )
+        image = _preview_jpeg
+        version = _preview_version
+
+    if not image:
+        return ("", 204)
+    return Response(
+        image,
+        mimetype="image/jpeg",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "X-Frame-Version": str(version),
+        },
+    )
 
 
 @app.route("/api/cameras")
@@ -396,11 +568,17 @@ def _safe_delete_snapshot(snapshot_path):
 
 
 def _is_allowed_snapshot_path(path):
-    """Accept the canonical directory and the legacy Web working directory."""
-    roots = (
+    """Accept canonical, legacy Web, and configured snapshot directories."""
+    roots = [
         os.path.abspath(os.path.join(PROJECT_ROOT, "snapshots")),
         os.path.abspath(os.path.join(PROJECT_ROOT, "src", "web", "snapshots")),
-    )
+    ]
+    try:
+        cfg = Config(_CONFIG_PATH)
+        configured = cfg.resolve_path(cfg.snapshot.get("save_to", "./snapshots/"))
+        roots.append(os.path.abspath(configured))
+    except Exception:
+        pass
     for root in roots:
         try:
             if os.path.commonpath([os.path.abspath(path), root]) == root:
@@ -463,12 +641,21 @@ def api_select_camera():
         }), 409
 
     data = request.get_json(silent=True) or {}
-    try:
-        device_id = int(data.get("device_id"))
-    except (TypeError, ValueError):
-        return jsonify({"ok": False, "message": "摄像头编号必须是整数"}), 400
-    if not 0 <= device_id <= 9:
-        return jsonify({"ok": False, "message": "摄像头编号必须在 0-9 之间"}), 400
+    raw_device_id = data.get("device_id")
+    if isinstance(raw_device_id, str) and raw_device_id.strip().lower().startswith(
+        ("http://", "https://", "rtsp://")
+    ):
+        device_id = raw_device_id.strip()
+    else:
+        try:
+            device_id = int(raw_device_id)
+        except (TypeError, ValueError):
+            return jsonify({
+                "ok": False,
+                "message": "摄像头编号必须是 0-9 整数，或有效的 http/rtsp 视频流地址",
+            }), 400
+        if not 0 <= device_id <= 9:
+            return jsonify({"ok": False, "message": "摄像头编号必须在 0-9 之间"}), 400
 
     cfg = _load_yaml_config()
     camera_cfg = cfg.setdefault("camera", {})
@@ -763,7 +950,7 @@ def api_test_email():
     try:
         sent = Alerter(Config(_CONFIG_PATH)).send_test_email()
     except Exception:
-        _log.exception("SMTP test failed")
+        logging.getLogger(__name__).exception("SMTP test failed")
         sent = False
     if not sent:
         return jsonify({

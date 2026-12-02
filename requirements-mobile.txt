@@ -1,0 +1,6 @@
+# Lightweight requirements for Android Termux / ARM devices using OpenCV YuNet+SFace backend
+# Note: On Termux, install opencv & numpy via `pkg install python-opencv python-numpy` first.
+opencv-python>=4.8
+pyyaml>=6.0
+flask>=3.0
+waitress>=3.0

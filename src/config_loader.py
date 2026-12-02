@@ -16,6 +16,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "reconnect_interval_seconds": 5,
     },
     "recognition": {
+        "backend": "auto",
+        "models_dir": "./models",
+        "score_threshold": 0.75,
         "tolerance": 0.5,
         "model": "hog",
         "stranger_tolerance": 0.5,
@@ -72,7 +75,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     },
     "preview": {
         "enabled": True,
-        "jpeg_quality": 75,
+        "jpeg_quality": 70,
+        "max_fps": 15,
+        "max_width": 800,
     },
 }
 

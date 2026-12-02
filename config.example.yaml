@@ -1,4 +1,5 @@
 camera:
+  # 本地摄像头填整数（如 0）；手机/网络推流填 URL（如 "http://127.0.0.1:8082/video"）
   device_id: 0
   width: 640
   height: 480
@@ -6,6 +7,11 @@ camera:
   reconnect_interval_seconds: 5
 
 recognition:
+  # auto: 优先 face_recognition，未安装时自动使用 opencv (YuNet+SFace)
+  # opencv: 轻量免编译 dlib，适合手机/树莓派（推荐 tolerance: 0.55）
+  backend: "auto"
+  models_dir: "./models"
+  score_threshold: 0.75
   tolerance: 0.5
   model: "hog"
   stranger_tolerance: 0.5

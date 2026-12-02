@@ -6,8 +6,18 @@ from collections import deque
 from contextlib import closing
 from typing import List, Optional
 
-import face_recognition
 import numpy as np
+
+try:
+    import face_recognition
+except ImportError:
+    face_recognition = None
+
+from face_backend import (
+    compute_face_distances,
+    get_opencv_backend,
+    resolve_backend,
+)
 
 logger = logging.getLogger(__name__)
 SUPPORTED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp"}
@@ -20,11 +30,32 @@ def person_name_from_filename(filename: str) -> str:
 
 
 class FaceRecognizer:
-    def __init__(self, known_faces_dir: str, tolerance: float = 0.5, cache_path: str | None = None):
+    def __init__(
+        self,
+        known_faces_dir: str,
+        tolerance: float = 0.5,
+        cache_path: str | None = None,
+        backend: str = "auto",
+        models_dir: str | None = None,
+        score_threshold: float = 0.75,
+    ):
         self._tolerance = tolerance
+        self._backend = resolve_backend(backend)
+        self._opencv_backend = (
+            get_opencv_backend(
+                models_dir=models_dir, score_threshold=score_threshold
+            )
+            if self._backend == "opencv"
+            else None
+        )
         self._known_encodings: List[np.ndarray] = []
         self._known_names: List[str] = []
-        self._cache = FaceEncodingCache(cache_path) if cache_path else None
+        cache_namespace = "" if self._backend == "face_recognition" else f"{self._backend}::"
+        self._cache = (
+            FaceEncodingCache(cache_path, namespace=cache_namespace)
+            if cache_path
+            else None
+        )
         cached_count = 0
         calculated_count = 0
 
@@ -47,6 +78,9 @@ class FaceRecognizer:
                 if encoding is not None:
                     cached_count += 1
                     encodings = [encoding]
+                elif self._opencv_backend is not None:
+                    encodings = self._opencv_backend.load_and_encode_image(filepath)
+                    calculated_count += 1
                 else:
                     image = face_recognition.load_image_file(filepath)
                     encodings = face_recognition.face_encodings(image)
@@ -73,16 +107,16 @@ class FaceRecognizer:
             logger.info("已注册熟人: %s", name)
 
         logger.info(
-            "熟人库加载完成: %d 个样本（缓存 %d，重新计算 %d，tolerance=%.2f）",
-            len(self._known_names), cached_count, calculated_count, tolerance
+            "熟人库加载完成: %d 个样本（backend=%s，缓存 %d，重新计算 %d，tolerance=%.2f）",
+            len(self._known_names), self._backend, cached_count, calculated_count, tolerance
         )
 
     def recognize(self, face_encoding: np.ndarray) -> Optional[str]:
         if not self._known_encodings:
             return None
 
-        distances = face_recognition.face_distance(
-            self._known_encodings, face_encoding
+        distances = compute_face_distances(
+            self._known_encodings, face_encoding, backend=self._backend
         )
 
         min_distance = np.min(distances)
@@ -108,8 +142,9 @@ class FaceRecognizer:
 class FaceEncodingCache:
     """SQLite cache invalidated automatically by file size and modification time."""
 
-    def __init__(self, database_path: str):
+    def __init__(self, database_path: str, namespace: str = ""):
         self._database_path = os.path.abspath(database_path)
+        self._namespace = namespace
         os.makedirs(os.path.dirname(self._database_path), exist_ok=True)
         with closing(self._connect()) as connection, connection:
             connection.execute("""
@@ -124,13 +159,16 @@ class FaceEncodingCache:
     def _connect(self):
         return sqlite3.connect(self._database_path, timeout=5)
 
+    def _key(self, path: str) -> str:
+        return f"{self._namespace}{os.path.abspath(path)}"
+
     def get(self, path: str) -> np.ndarray | None:
         absolute = os.path.abspath(path)
         stat = os.stat(absolute)
         with closing(self._connect()) as connection:
             row = connection.execute(
                 "SELECT mtime_ns, file_size, encoding FROM face_encodings WHERE path = ?",
-                (absolute,),
+                (self._key(absolute),),
             ).fetchone()
         if not row or row[0] != stat.st_mtime_ns or row[1] != stat.st_size:
             return None
@@ -149,7 +187,7 @@ class FaceEncodingCache:
                     mtime_ns = excluded.mtime_ns,
                     file_size = excluded.file_size,
                     encoding = excluded.encoding
-            """, (absolute, stat.st_mtime_ns, stat.st_size, payload))
+            """, (self._key(absolute), stat.st_mtime_ns, stat.st_size, payload))
 
 
 class StrangerTracker:
@@ -161,11 +199,13 @@ class StrangerTracker:
         retention_seconds: int = 3600,
         max_entries: int = 200,
         max_samples: int = 5,
+        backend: str = "auto",
     ):
         self._tolerance = tolerance
         self._retention_seconds = retention_seconds
         self._max_entries = max_entries
         self._max_samples = max(1, int(max_samples))
+        self._backend = resolve_backend(backend)
         self._entries = {}
         self._next_id = 1
 
@@ -180,7 +220,9 @@ class StrangerTracker:
                 for sample in entry["encodings"]:
                     sample_owners.append(stranger_id)
                     encodings.append(sample)
-            distances = face_recognition.face_distance(encodings, face_encoding)
+            distances = compute_face_distances(
+                encodings, face_encoding, backend=self._backend
+            )
             matched_index = int(np.argmin(distances))
             if distances[matched_index] <= self._tolerance:
                 stranger_id = sample_owners[matched_index]

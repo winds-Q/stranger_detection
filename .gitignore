@@ -10,3 +10,5 @@ src/logs/*.log
 config.yaml
 data/*.db
 data/*.db-*
+models/*.onnx
+.smtp_secret

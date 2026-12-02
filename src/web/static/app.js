@@ -10,6 +10,8 @@ const btnSaveCamera = document.getElementById("btnSaveCamera");
 let logLines = [];
 let logEventSource = null;
 let previewActive = false;
+let previewAbortController = null;
+let previewObjectUrl = null;
 
 function updateButtons(running) {
     btnStart.disabled = running;
@@ -21,19 +23,72 @@ function updateButtons(running) {
     updatePreview(running);
 }
 
+async function runLowLatencyPreviewLoop(image) {
+    let lastVersion = -1;
+    while (previewActive) {
+        const controller = new AbortController();
+        previewAbortController = controller;
+        const startedAt = performance.now();
+        try {
+            const url = lastVersion >= 0
+                ? `/api/preview/snapshot?after=${lastVersion}&t=${Date.now()}`
+                : `/api/preview/snapshot?t=${Date.now()}`;
+            const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+            if (!previewActive) break;
+            if (res.status === 200) {
+                const verHeader = res.headers.get("X-Frame-Version");
+                if (verHeader) lastVersion = Number(verHeader);
+                const blob = await res.blob();
+                if (!previewActive) break;
+                const nextUrl = URL.createObjectURL(blob);
+                await new Promise((resolve) => {
+                    image.onload = resolve;
+                    image.onerror = resolve;
+                    image.src = nextUrl;
+                });
+                if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+                previewObjectUrl = nextUrl;
+            } else if (res.status === 409) {
+                await new Promise(r => setTimeout(r, 300));
+            }
+        } catch (err) {
+            if (!previewActive || (err && err.name === "AbortError")) break;
+            await new Promise(r => setTimeout(r, 250));
+        }
+        const elapsed = performance.now() - startedAt;
+        if (elapsed < 60 && previewActive) {
+            await new Promise(r => setTimeout(r, 60 - elapsed));
+        }
+    }
+}
+
 function updatePreview(running) {
     const image = document.getElementById("previewImage");
     const frame = document.getElementById("previewFrame");
     const state = document.getElementById("previewState");
     if (running && !previewActive) {
         previewActive = true;
-        image.src = `/api/preview?t=${Date.now()}`;
         frame.classList.add("active");
         state.textContent = "直播中";
         state.className = "event-status status-sent";
+        if (typeof fetch === "function" && typeof URL !== "undefined" && URL.createObjectURL) {
+            runLowLatencyPreviewLoop(image);
+        } else {
+            image.src = `/api/preview?t=${Date.now()}`;
+        }
     } else if (!running && previewActive) {
         previewActive = false;
+        if (previewAbortController) {
+            previewAbortController.abort();
+            previewAbortController = null;
+        }
+        image.onload = null;
+        image.onerror = null;
         image.removeAttribute("src");
+        if (previewObjectUrl) {
+            URL.revokeObjectURL(previewObjectUrl);
+            previewObjectUrl = null;
+        }
         frame.classList.remove("active");
         state.textContent = "未运行";
         state.className = "event-status status-pending";

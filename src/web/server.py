@@ -34,8 +34,9 @@ def main():
             web_app.app,
             host=host,
             port=port,
-            threads=8,
+            threads=16,
             channel_timeout=60,
+            send_bytes=1,
             clear_untrusted_proxy_headers=True,
         )
     finally:

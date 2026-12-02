@@ -505,6 +505,51 @@ class WebAppTests(unittest.TestCase):
         )
         self.assertEqual(400, response.status_code)
 
+    def test_camera_selection_accepts_stream_url(self):
+        with patch.object(
+            web_app,
+            "_load_yaml_config",
+            return_value={"camera": {"device_id": 0}},
+        ), patch.object(web_app, "_save_yaml_config") as save_config:
+            response = self.client.post(
+                "/api/cameras/select",
+                json={"device_id": "http://127.0.0.1:8082/video"},
+            )
+
+        self.assertEqual(200, response.status_code)
+        self.assertEqual(
+            "http://127.0.0.1:8082/video",
+            save_config.call_args.args[0]["camera"]["device_id"],
+        )
+
+    def test_camera_supports_stream_url_source(self):
+        capture = MagicMock()
+        capture.isOpened.return_value = True
+        capture.get.side_effect = [640, 480]
+        factory = MagicMock(return_value=capture)
+        camera = Camera(
+            device_id="http://127.0.0.1:8082/video",
+            capture_factory=factory,
+        )
+        factory.assert_called_once_with("http://127.0.0.1:8082/video")
+        capture.set.assert_any_call(cv2.CAP_PROP_BUFFERSIZE, 1)
+        camera.release()
+
+    def test_opencv_cosine_distance_matches_similar_vectors(self):
+        from face_backend import compute_face_distances
+
+        base = np.zeros(128, dtype=np.float64)
+        base[0] = 1.0
+        same = np.zeros(128, dtype=np.float64)
+        same[0] = 0.99
+        same[1] = 0.14
+        diff = np.zeros(128, dtype=np.float64)
+        diff[1] = 1.0
+
+        distances = compute_face_distances([base, diff], same, backend="opencv")
+        self.assertLess(distances[0], 0.05)
+        self.assertGreater(distances[1], 0.8)
+
     def test_detection_start_is_blocked_during_camera_scan(self):
         web_app._camera_operation_lock.acquire()
         try:
@@ -516,45 +561,55 @@ class WebAppTests(unittest.TestCase):
 
 class StrangerTrackerTests(unittest.TestCase):
     def test_same_face_gets_same_id_and_different_face_gets_new_id(self):
-        tracker = StrangerTracker(tolerance=0.5)
-        face_a = np.zeros(128)
-        face_a_changed = np.full(128, 0.01)
-        face_b = np.ones(128)
+        tracker = StrangerTracker(tolerance=0.5, backend="opencv")
+        face_a = np.zeros(128, dtype=np.float64)
+        face_a[0] = 1.0
+        face_a_changed = np.zeros(128, dtype=np.float64)
+        face_a_changed[0] = 0.99
+        face_a_changed[1] = 0.14
+        face_b = np.zeros(128, dtype=np.float64)
+        face_b[1] = 1.0
 
         first_id = tracker.identify(face_a)
         self.assertEqual(first_id, tracker.identify(face_a_changed))
         self.assertNotEqual(first_id, tracker.identify(face_b))
 
     def test_retains_multiple_recent_samples_without_unbounded_growth(self):
-        tracker = StrangerTracker(tolerance=0.5, max_samples=3)
-        stranger_id = tracker.identify(np.zeros(128))
+        tracker = StrangerTracker(tolerance=0.5, max_samples=3, backend="opencv")
+        base = np.zeros(128, dtype=np.float64)
+        base[0] = 1.0
+        stranger_id = tracker.identify(base)
 
         for value in (0.01, 0.02, 0.03, 0.04):
-            self.assertEqual(
-                stranger_id,
-                tracker.identify(np.full(128, value)),
-            )
+            sample = base.copy()
+            sample[1] = value
+            self.assertEqual(stranger_id, tracker.identify(sample))
 
         self.assertEqual(3, tracker.sample_count(stranger_id))
 
     def test_matches_any_sample_in_identity_history(self):
-        tracker = StrangerTracker(tolerance=0.5, max_samples=5)
-        stranger_id = tracker.identify(np.zeros(128))
-        tracker.identify(np.full(128, 0.04))
+        tracker = StrangerTracker(tolerance=0.5, max_samples=5, backend="opencv")
+        base = np.zeros(128, dtype=np.float64)
+        base[0] = 1.0
+        shifted = base.copy()
+        shifted[1] = 0.2
+        stranger_id = tracker.identify(base)
+        tracker.identify(shifted)
 
-        self.assertEqual(stranger_id, tracker.identify(np.zeros(128)))
+        self.assertEqual(stranger_id, tracker.identify(base))
 
 
 class FaceRecognizerLoadingTests(unittest.TestCase):
     def test_ignores_gitkeep_without_loading_it_as_an_image(self):
+        mock_backend = MagicMock()
         with (
             patch("recognizer.os.path.isdir", return_value=True),
             patch("recognizer.os.listdir", return_value=[".gitkeep"]),
             patch("recognizer.os.path.isfile", return_value=True),
-            patch("recognizer.face_recognition.load_image_file") as loader,
+            patch("recognizer.get_opencv_backend", return_value=mock_backend),
         ):
-                recognizer = FaceRecognizer(TEST_TEMP_ROOT)
-        loader.assert_not_called()
+            recognizer = FaceRecognizer(TEST_TEMP_ROOT, backend="opencv")
+        mock_backend.load_and_encode_image.assert_not_called()
         self.assertEqual(0, recognizer.known_count)
 
     def test_reuses_cached_encoding_for_unchanged_photo(self):
@@ -570,16 +625,17 @@ class FaceRecognizerLoadingTests(unittest.TestCase):
                 os.remove(path)
 
         encoding = np.arange(128, dtype=np.float64)
-        with patch("recognizer.face_recognition.load_image_file", return_value=object()), patch(
-            "recognizer.face_recognition.face_encodings", return_value=[encoding]
-        ):
-            first = FaceRecognizer(directory, cache_path=cache_path)
-        with patch("recognizer.face_recognition.load_image_file") as loader:
-            second = FaceRecognizer(directory, cache_path=cache_path)
+        mock_backend = MagicMock()
+        mock_backend.load_and_encode_image.return_value = [encoding]
+        with patch("recognizer.get_opencv_backend", return_value=mock_backend):
+            first = FaceRecognizer(directory, cache_path=cache_path, backend="opencv")
+        mock_backend_second = MagicMock()
+        with patch("recognizer.get_opencv_backend", return_value=mock_backend_second):
+            second = FaceRecognizer(directory, cache_path=cache_path, backend="opencv")
 
         self.assertEqual(1, first.known_count)
         self.assertEqual(1, second.known_count)
-        loader.assert_not_called()
+        mock_backend_second.load_and_encode_image.assert_not_called()
         os.remove(photo_path)
         os.rmdir(directory)
         os.remove(cache_path)

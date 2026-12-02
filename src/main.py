@@ -56,9 +56,18 @@ def main():
             "reconnect_interval_seconds", 5
         ),
     )
+    rec_backend = config.recognition.get("backend", "auto")
+    models_dir = config.resolve_path(
+        config.recognition.get("models_dir", "./models")
+    )
+    score_threshold = float(config.recognition.get("score_threshold", 0.75))
+
     detector = FaceDetector(
         model=config.recognition.get("model", "hog"),
         upsample=config.recognition.get("upsample", 1),
+        backend=rec_backend,
+        models_dir=models_dir,
+        score_threshold=score_threshold,
     )
     recognizer = FaceRecognizer(
         known_faces_dir=os.path.join(PROJECT_ROOT, "known_faces"),
@@ -66,6 +75,9 @@ def main():
         cache_path=config.resolve_path(
             config.database.get("face_cache_path", "./data/face_encodings.db")
         ),
+        backend=rec_backend,
+        models_dir=models_dir,
+        score_threshold=score_threshold,
     )
     stranger_tracker = StrangerTracker(
         tolerance=config.recognition.get("stranger_tolerance", 0.5),
@@ -73,6 +85,7 @@ def main():
             "stranger_retention_seconds", 3600
         ),
         max_samples=config.recognition.get("stranger_max_samples", 5),
+        backend=rec_backend,
     )
     alerter = Alerter(config)
     alert_dispatcher = AsyncAlertDispatcher(
